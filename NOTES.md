@@ -45,3 +45,6 @@ Each test builds its own campaign and vouchers, so it doesn't depend on the seed
 
 - Add unique constraints and indexes: `voucher.code`, `redemption.voucher_id`, and `redemption(campaign_id, user_id)`.
 - Introduce
+
+## What did you get wrong first, and how did you notice?
+- I notice I calls findByCodeForUpdate cause 500 error(TransactionRequiredException), and after that claude has remind me and fix it.
