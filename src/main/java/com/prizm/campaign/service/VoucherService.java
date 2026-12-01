@@ -11,6 +11,9 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.util.Date;
 
@@ -31,13 +34,14 @@ public class VoucherService {
     @Autowired
     private AuditClient auditClient;
 
+    @Transactional
     public RedeemResponse redeem(String code, String userId) {
 
         if (userId == null || userId.isBlank()) {
             return RedeemResponse.fail("userId is required");
         }
 
-        Voucher voucher = voucherRepository.findByCode(code);
+        Voucher voucher = voucherRepository.findByCodeForUpdate(code);
         if (voucher == null) {
             return RedeemResponse.fail("Voucher not found");
         }
@@ -50,7 +54,7 @@ public class VoucherService {
             return RedeemResponse.fail("Voucher is void");
         }
 
-        Campaign campaign = campaignRepository.findById(voucher.getCampaignId()).get();
+        Campaign campaign = campaignRepository.findByIdForUpdate(voucher.getCampaignId()).get();
 
         if (!campaign.isActive()) {
             return RedeemResponse.fail("Campaign is not active");
@@ -79,17 +83,22 @@ public class VoucherService {
                 voucher.getId(), campaign.getId(), userId, new Date());
         redemptionRepository.save(redemption);
 
-        try {
-            auditClient.recordRedemption(campaign.getClientCode(), voucher.getCode(), userId);
-        } catch (Exception e) {
-            log.error("audit call failed");
-        }
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            @Override
+            public void afterCommit() {
+                try {
+                    auditClient.recordRedemption(campaign.getClientCode(), voucher.getCode(), userId);
+                } catch (Exception e) {
+                    log.error("audit call failed");
+                }
+            }
+        });
 
         return RedeemResponse.ok(voucher.getCode(), campaign.getRemainingStock());
     }
 
     public RedeemResponse voidVoucher(String code) {
-        Voucher voucher = voucherRepository.findByCode(code);
+        Voucher voucher = voucherRepository.findByCodeForUpdate(code);
         if (voucher == null) {
             return RedeemResponse.fail("Voucher not found");
         }
