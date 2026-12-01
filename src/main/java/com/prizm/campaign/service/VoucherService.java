@@ -97,6 +97,7 @@ public class VoucherService {
         return RedeemResponse.ok(voucher.getCode(), campaign.getRemainingStock());
     }
 
+    @Transactional
     public RedeemResponse voidVoucher(String code) {
         Voucher voucher = voucherRepository.findByCodeForUpdate(code);
         if (voucher == null) {
