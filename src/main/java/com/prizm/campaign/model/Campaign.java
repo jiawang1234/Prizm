@@ -20,6 +20,14 @@ public class Campaign {
     @Column(name = "remaining_stock")
     private int remainingStock;
 
+    // Max vouchers one user may redeem in this campaign. The DB column also
+    // defaults to 2; the field default covers campaigns built in code, since
+    // JPA writes every mapped column on insert and would bypass the DB default.
+    @Column(name = "max_redemptions_per_user", nullable = false)
+    private int maxRedemptionsPerUser = DEFAULT_MAX_REDEMPTIONS_PER_USER;
+
+    public static final int DEFAULT_MAX_REDEMPTIONS_PER_USER = 2;
+
     private boolean active;
 
     public Long getId() { return id; }
@@ -32,6 +40,8 @@ public class Campaign {
     public void setTotalStock(int totalStock) { this.totalStock = totalStock; }
     public int getRemainingStock() { return remainingStock; }
     public void setRemainingStock(int remainingStock) { this.remainingStock = remainingStock; }
+    public int getMaxRedemptionsPerUser() { return maxRedemptionsPerUser; }
+    public void setMaxRedemptionsPerUser(int maxRedemptionsPerUser) { this.maxRedemptionsPerUser = maxRedemptionsPerUser; }
     public boolean isActive() { return active; }
     public void setActive(boolean active) { this.active = active; }
 }
