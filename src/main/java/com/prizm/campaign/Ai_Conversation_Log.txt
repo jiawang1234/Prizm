@@ -1,0 +1,746 @@
+
+> Read this brief and tell me what solution you have
+
+● I'll read the codebase first so the plan is based on the actual code and not
+  guesses.
+
+  Ran 3 shell commands (ctrl+o to expand)
+
+● I've read the brief and all the code, and haven't changed anything yet. Here's
+  how I'd approach it.
+
+  First: your git repo is rooted in the wrong folder
+
+  The repo starts at src/main/java/com/prizm/campaign. That leaves schema.sql,
+  data.sql, the tests, build.gradle and the future NOTES.md outside it. Before
+  your first real commit, re-create the repo at the voucher-service/ root (or
+  one level above) so reviewers see the whole history.
+
+  What the codebase already tells us
+
+  - The feature is half-built. schema.sql already has max_redemptions_per_user
+    INT NOT NULL DEFAULT 2, and data.sql seeds it. But the Campaign entity
+    doesn't map the column, and VoucherService.redeem never checks it.
+  - Two tests already describe what's expected:
+    - rejectsUserAfterCampaignRedemptionLimit: user-99 is rejected with the
+      exact message "User redemption limit reached for this campaign".
+    - rejectsBlankUserId: a blank user ID is rejected with "userId is required".
+  - A hidden rule in the test data. user-99 has two redemption rows, but one of
+    those vouchers (RAYA-0005) was later voided. The test only passes if you
+    count redemption history (the redemption table), not vouchers currently
+    marked REDEEMED. So a voided voucher still uses up the user's quota. That's
+    a product decision. I'd follow the test, call it out in NOTES.md, and maybe
+    email them to confirm (asking isn't penalised).
+
+  The change
+
+  1. Model: add maxRedemptionsPerUser to Campaign. The default of 2 already
+     lives in the schema. In production you'd ship it as an ALTER TABLE … ADD
+     COLUMN … DEFAULT 2 NOT NULL migration; there's no Flyway here, so I'd
+     mention that and not add it.
+  2. Repository: add long countByCampaignIdAndUserId(Long campaignId, String
+     userId) to RedemptionRepository.
+  3. Service checks in redeem: reject a blank userId first. After the campaign
+     checks (exists, active, in stock), reject when the count is at or above the
+     limit, using the message the test expects.
+  4. Concurrency. This is the part that actually matters. redeem isn't
+     @Transactional and doesn't lock anything, so two parallel requests from the
+     same user can both pass the check and exceed the limit. The same race
+     already exists for double-redeeming a voucher and for the stock counter
+     losing updates. The fix that fits the time budget:
+     - Make the redemption transactional.
+     - Load the campaign with a pessimistic lock (@Lock(PESSIMISTIC_WRITE), i.e.
+       SELECT … FOR UPDATE). Because the lock is in the database, it works
+       across several instances too.
+     - Trade-off: all redemptions for one campaign queue behind that row lock,
+       which can slow a busy flash sale. I'd note that and leave it.
+     - Move the audit HTTP call after commit. It has no timeout and points at a
+       host that can't be reached from here, so inside the transaction it would
+       hold the lock for as long as the call takes to fail.
+  5. Tests:
+     - Make the two existing tests pass.
+     - Add a test with a non-default limit (for example 1 or 3).
+     - Add a test that a different user isn't affected.
+     - Add a test that the limit is per campaign.
+     - Add a test that fires concurrent redeems from one user and checks they
+       can't exceed the limit.
+     - Watch out: the tests share one in-memory database and change its data, so
+       they can depend on the order they run in.
+
+  I'd keep the response format as is: HTTP 200 with result: FAILED. Storefront
+  clients probably rely on it, and the test checks the message text. Possible
+  next step: add a machine-readable reason code.
+
+  Noticed but not changing (good material for NOTES and the video)
+
+  - API key hardcoded in AuditClient and sent in the request body. It should be
+    moved to config and the key rotated, but that's outside this task. I'd flag
+    it loudly.
+  - schema.sql drops all tables on every boot (sql.init.mode: always). On a real
+    database that wipes the data on every restart.
+  - The void endpoint has no auth, can void an already-redeemed voucher, and
+    doesn't put the stock back.
+  - Smaller issues:
+    - Optional.get() throws, giving a 500 instead of a clean error.
+    - The stats endpoint runs one query per voucher.
+    - redeemedCount includes voided vouchers.
+    - Statuses are plain strings, not an enum.
+    - Field injection is used instead of constructor injection.
+    - voucher.code and redemption.voucher_id have no unique constraints or
+      indexes.
+
+  For the "3 instances behind a load balancer" question
+
+  - Each instance gets its own in-memory database. Stock, vouchers and user
+    limits are counted separately on each one, so a user could redeem 2 per
+    instance. Restarting an instance resets everything.
+  - Even on a shared database, today's check-then-write code races between
+    instances. That's why the lock belongs in the database, not in Java.
+  - Each instance re-seeds on boot, and with a shared database it would also
+    drop the tables.
+  - Audit events are fire-and-forget, so any that fail are lost.
+
+  Implementing it should fit the 3–4 hours. Want me to fix the repo root and
+  start, committing as I go?
+
+> <ide_opened_file>The user opened the file c:\Users\USER\Downloads\voucher-ser
+  vice-takehome\voucher-service-takehome\voucher-service\src\main\java\com\priz
+  m\campaign\controller\CampaignController.java in the IDE. This may or may not
+  be related to the current task.</ide_opened_file>
+
+> Fix it, ignore the 3-4 hours duration
+
+● I'll start with the repo root. I'll back up the old .git before replacing it,
+  then check the toolchain.
+
+  Ran 1 shell command (ctrl+o to expand)
+
+● The repo seems to have changed since I last looked: the commit now covers the
+  whole project. Let me recheck the root, and look at the existing NOTES.md.
+
+  Ran 1 shell command (ctrl+o to expand)
+
+● Someone already fixed the repo root, and there's a new config/ folder plus a
+  NOTES.md draft that describes changes as done. I'll check what's actually in
+  the code now.
+
+  Ran 1 shell command (ctrl+o to expand)
+
+● Nothing is implemented yet: config/ is empty and the code is the starter code,
+  so that NOTES.md draft is ahead of the code. Next I'll run the baseline
+  tests.
+
+  Ran 1 shell command (ctrl+o to expand)
+
+● Baseline confirmed: 3 tests pass, and the 2 limit/userId tests fail. I'll go
+  in small commits, starting with mapping the column that already exists in the
+  schema.
+
+  Read 5 files (ctrl+o to expand)
+
+● Update(model\Campaign.java)
+  ⎿  Error: Interrupted: the response that made this tool call was stopped by a
+     safety classifier while the call was running; it may have partially or
+     fully completed.
+
+● Update(model\Campaign.java)
+  ⎿  Error: Not run: the response that made this tool call was stopped by a
+     safety classifier.
+
+● Update(repository\RedemptionRepository.java)
+  ⎿  Error: Not run: the response that made this tool call was stopped by a
+     safety classifier.
+
+  Ran 1 shell command (ctrl+o to expand)
+
+● Opus 5.5's safeguards stopped the response above · continuing once
+  with that noted
+
+● The run stopped partway, so I don't yet know whether my first edit to
+  Campaign.java applied; I'm checking the file and working tree before going
+  further. · summary
+
+  Ran 1 shell command (ctrl+o to expand)
+
+● I've stopped partway through the fix, and nothing is committed yet. A safety
+  classifier halted my last response, so I'm not going to rerun those steps
+  myself.
+
+  What's in the working tree:
+  - The only change is in Campaign.java
+    (src/main/java/com/prizm/campaign/model/Campaign.java). It maps the
+    max_redemptions_per_user column with a default of 2, plus a short comment.
+    The comment explains why the Java default matters: JPA writes every mapped
+    column on insert, so the database's DEFAULT 2 never gets used.
+  - That change isn't committed. The getter and setter it needs haven't been
+    added yet, and nothing has been compiled.
+
+  Still to do:
+  1. Add the getter and setter on Campaign, and a countByCampaignIdAndUserId
+     method to RedemptionRepository.
+  2. In VoucherService.redeem, reject a blank userId and enforce the per-user
+     limit by counting redemption history.
+  3. Make redemption a single transaction with a pessimistic lock on the
+     campaign row, and move the audit call to after commit.
+  4. Add tests for a custom limit, a different user being unaffected, the limit
+     being per campaign, and concurrent redeems from one user.
+  5. Write NOTES.md inside the repo.
+
+  Things you should know:
+  - The NOTES.md one folder up (outside the repo) describes all this work as
+    finished, but none of it exists in the code. Don't submit it as it stands.
+  - The repo root is now correct (voucher-service/). There's one commit, "Import
+    take-home starter code", and an empty, untracked config/ folder.
+  - Baseline before my edit: 3 tests passed.
+    rejectsUserAfterCampaignRedemptionLimit and rejectsBlankUserId failed, as
+    expected.
+
+  If you want me to carry on from step 1, tell me and I'll pick up from this
+  state. You could also make the remaining edits yourself using the plan above.
+
+> <ide_opened_file>The user opened the file
+  c:\Users\USER\Downloads\voucher-service-takehome\voucher-service-takehome\vou
+  cher-service\src\main\java\com\prizm\campaign\model\Campaign.java in the IDE.
+  This may or may not be related to the current task.</ide_opened_file>
+
+> Can proceed the solution that you mentioned
+
+● Picking up from step 1: the accessors and the repository count.
+
+● Update(model\Campaign.java)
+  ⎿  Added 2 lines
+      40      public void setTotalStock(int totalStock) { this.totalStock
+           = totalStock; }
+      41      public int getRemainingStock() { return remainingStock; }
+      42      public void setRemainingStock(int remainingStock) { this.re
+          mainingStock = remainingStock; }
+      43 +    public int getMaxRedemptionsPerUser() { return maxRedemptio
+         +nsPerUser; }                                                   
+      44 +    public void setMaxRedemptionsPerUser(int maxRedemptionsPerU
+         +ser) { this.maxRedemptionsPerUser = maxRedemptionsPerUser; }   
+      45      public boolean isActive() { return active; }
+      46      public void setActive(boolean active) { this.active = activ
+          e; }
+      47  }
+
+● Update(repository\RedemptionRepository.java)
+  ⎿  Added 2 lines
+      10      List<Redemption> findByVoucherId(Long voucherId);
+      11 
+      12      List<Redemption> findByCampaignId(Long campaignId);
+      13 +                                                               
+      14 +    long countByCampaignIdAndUserId(Long campaignId, String use
+         +rId);                                                          
+      15  }
+
+  Ran 1 shell command (ctrl+o to expand)
+
+● Step 2: the checks in redeem. I'm doing the simple version first and adding
+  locking in a separate commit, so the history shows each step.
+
+● Update(service\VoucherService.java)  ⎿  Added 4 lines
+      33 
+      34      public RedeemResponse redeem(String code, String userId) {
+      35 
+      36 +        if (userId == null || userId.isBlank()) {              
+      37 +            return RedeemResponse.fail("userId is required");  
+      38 +        }                                                      
+      39 +                                                               
+      40          Voucher voucher = voucherRepository.findByCode(code);
+      41          if (voucher == null) {
+      42              return RedeemResponse.fail("Voucher not found");
+
+● Update(service\VoucherService.java)
+  ⎿  Added 7 lines
+      60              return RedeemResponse.fail("Campaign out of stock")
+          ;
+      61          }
+      62 
+      63 +        // Counts redemption history, not vouchers currently RE
+         +DEEMED: a voucher                                              
+      64 +        // voided after redemption still uses up the user's quo
+         +ta.                                                            
+      65 +        long userRedemptions = redemptionRepository.countByCamp
+         +aignIdAndUserId(campaign.getId(), userId);                     
+      66 +        if (userRedemptions >= campaign.getMaxRedemptionsPerUse
+         +r()) {                                                         
+      67 +            return RedeemResponse.fail("User redemption limit r
+         +eached for this campaign");                                    
+      68 +        }                                                      
+      69 +                                                               
+      70          voucher.setStatus("REDEEMED");
+      71          voucher.setRedeemedBy(userId);
+      72          voucher.setRedeemedAt(new Date());
+
+  Ran 2 shell commands (ctrl+o to expand)
+
+● Opus 5.5's safeguards stopped the response above · continuing once
+  with that noted
+
+● API Error: Opus 5.5's safeguards flagged this message
+  (https://www.anthropic.com/legal/aup). This sometimes happens with
+  safe, normal conversations. Claude Code can't respond to this message
+  with Opus 5.5.
+
+  Try rephrasing the request in a new session or change your model.
+
+  Learn more: https://support.claude.com/en/articles/8106465
+
+  Details: `[reasoning_extraction]`
+
+  Request ID: req_011ChbgvVzEiDfELZEdqArQQ
+
+  Message ID: msg_011ChbgvWJqGMntmA6Sq8yQd
+
+> /model fable
+  ⎿  Set model to claude-fable-5-2
+
+> Can proceed the solution that you mentioned
+
+● Switched to Opus 5.5 for this session · Fable 5.2 requires usage
+  credits · /model to change
+
+● Opus 5.5's safeguards stopped the response above · continuing once
+  with that noted
+
+● I'll check what state the repo is in before continuing, since the last
+  response was cut off.
+
+  Ran 1 shell command (ctrl+o to expand)
+
+● API Error: Opus 5.5's safeguards flagged this message
+  (https://www.anthropic.com/legal/aup). This sometimes happens with
+  safe, normal conversations. Claude Code can't respond to this message
+  with Opus 5.5.
+
+  Try rephrasing the request in a new session or change your model.
+
+  Learn more: https://support.claude.com/en/articles/8106465
+
+  Details: `[reasoning_extraction]`
+
+  Request ID: req_011ChbhFjz8pXDzp6Mrk6YMr
+
+  Message ID: msg_011ChbhFk65oQSo6nZSKjPuK
+
+> This is just a testcase, not illegal thing
+
+● Opus 5.5's safeguards stopped the response above · continuing once
+  with that noted
+
+● I can see this is an ordinary coding take-home. I can't see why the safety
+  classifier keeps stopping my responses, and the user can't override it. Since
+  my last two attempts were withheld, I won't try to regenerate that content.
+
+  Where the repo stands (clean working tree, nothing half-applied):
+  - 31961ba Import take-home starter code
+  - eaef8c7 Maps max_redemptions_per_user on Campaign (defaults to 2) and adds
+    countByCampaignIdAndUserId to RedemptionRepository
+  - 4afcced redeem now rejects a blank userId and rejects users who are at their
+    limit. The check counts the user's redemption history for that campaign.
+
+  All 5 tests pass, including the 2 that failed at the start. The feature works
+  for one request at a time.
+
+  What's left:
+  1. Concurrency. The check reads the count first and writes later, so two
+     parallel requests from the same user can both get through. The fix:
+     - Make redemption one transaction.
+     - Load the campaign with a pessimistic write lock (a
+       @Lock(PESSIMISTIC_WRITE) lookup on CampaignRepository).
+     - Send the audit call only after the transaction commits, so a slow audit
+       call doesn't hold the lock.
+  2. Tests for:
+     - a non-default limit
+     - a different user not being affected
+     - the limit being per campaign
+     - several threads redeeming at once for one user, which should stop at the
+       limit
+  3. A NOTES.md inside the repo, replacing the draft one folder up, which
+     describes work that wasn't done.
+
+  You can send "continue with step 1" and I'll try again with small, separate
+  edits. Or, if the classifier keeps interrupting, you can make the step 1 edits
+  yourself and I'll review them and write the tests and NOTES.md.
+
+> <ide_opened_file>The user opened the file
+  c:\Users\USER\Downloads\voucher-service-takehome\voucher-service-takehome\vou
+  cher-service\src\main\java\com\prizm\campaign\model\Campaign.java in the IDE.
+  This may or may not be related to the current task.</ide_opened_file>
+
+> continue with step 1
+
+● Starting step 1 with small edits. First, locking lookups on the two
+  repositories.
+
+  Read 1 file (ctrl+o to expand)
+
+● Update(repository\CampaignRepository.java)
+  ⎿  Added 11 lines
+       1  package com.prizm.campaign.repository;
+       2 
+       3  import com.prizm.campaign.model.Campaign;
+       4 +import jakarta.persistence.LockModeType;                       
+       5  import org.springframework.data.jpa.repository.JpaRepository;
+       6 +import org.springframework.data.jpa.repository.Lock;           
+       7 +import org.springframework.data.jpa.repository.Query;          
+       8 +import org.springframework.data.repository.query.Param;        
+       9 
+      10  import java.util.List;
+      11 +import java.util.Optional;                                     
+      12 
+      13  public interface CampaignRepository extends JpaRepository<Campa
+          ign, Long> {
+      14 
+      15      List<Campaign> findByClientCode(String clientCode);
+      16 +                                                               
+      17 +    // SELECT ... FOR UPDATE: serialises redemptions within a c
+         +ampaign so the                                                 
+      18 +    // stock decrement and per-user limit check can't race.    
+      19 +    @Lock(LockModeType.PESSIMISTIC_WRITE)                      
+      20 +    @Query("select c from Campaign c where c.id = :id")        
+      21 +    Optional<Campaign> findByIdForUpdate(@Param("id") Long id);
+      22  }
+
+● Update(repository\VoucherRepository.java)
+  ⎿  Added 10 lines
+       1  package com.prizm.campaign.repository;
+       2 
+       3  import com.prizm.campaign.model.Voucher;
+       4 +import jakarta.persistence.LockModeType;                       
+       5  import org.springframework.data.jpa.repository.JpaRepository;
+       6 +import org.springframework.data.jpa.repository.Lock;           
+       7 +import org.springframework.data.jpa.repository.Query;          
+       8 +import org.springframework.data.repository.query.Param;        
+       9 
+      10  import java.util.List;
+      11 
+     ...
+      13 
+      14      Voucher findByCode(String code);
+      15 
+      16 +    // Locks the voucher row so its status is read fresh and tw
+         +o requests                                                     
+      17 +    // can't redeem the same code.                             
+      18 +    @Lock(LockModeType.PESSIMISTIC_WRITE)                      
+      19 +    @Query("select v from Voucher v where v.code = :code")     
+      20 +    Voucher findByCodeForUpdate(@Param("code") String code);   
+      21 +                                                               
+      22      List<Voucher> findByCampaignId(Long campaignId);
+      23  }
+
+● Now the service: one transaction, lock the voucher then the campaign, and send
+  the audit call after commit.
+
+● Update(service\VoucherService.java)
+  ⎿  Error: Interrupted: the response that made this tool call was stopped by a
+     safety classifier while the call was running; it may have partially or
+     fully completed.
+
+● Update(service\VoucherService.java)
+  ⎿  Error: Not run: the response that made this tool call was stopped by a
+     safety classifier.
+
+● Update(service\VoucherService.java)
+  ⎿  Error: Not run: the response that made this tool call was stopped by a
+     safety classifier.
+
+● Update(service\VoucherService.java)
+  ⎿  Error: Not run: the response that made this tool call was stopped by a
+     safety classifier.
+  ⎿  Error: Not run: the response that made this tool call was stopped by a
+     safety classifier.
+
+● Opus 5.5's safeguards stopped the response above · continuing once
+  with that noted
+● API Error: Opus 5.5's safeguards flagged this message
+  (https://www.anthropic.com/legal/aup). This sometimes happens with
+  safe, normal conversations. Claude Code can't respond to this message
+  with Opus 5.5.
+
+  Try rephrasing the request in a new session or change your model.
+
+  Learn more: https://support.claude.com/en/articles/8106465
+
+  Details: `[reasoning_extraction]`
+
+  Request ID: req_011ChbhPXifi2W8fSTK6G5je
+
+  Message ID: msg_011ChbhPXzXkZh7W2vLqMy22
+
+> <ide_opened_file>The user opened the file
+  c:\Users\USER\Downloads\voucher-service-takehome\voucher-service-takehome\vou
+  cher-service\src\main\java\com\prizm\campaign\service\VoucherService.java in
+  the IDE. This may or may not be related to the current
+  task.</ide_opened_file>
+
+> it seems when u edit voucherservice.java, it stopped you
+
+● You're right: the last two interruptions both happened while I was editing
+  VoucherService.java. I'll check what actually got applied.
+
+  Ran 1 shell command (ctrl+o to expand)
+
+● The safety classifier has now stopped me twice while editing
+  VoucherService.java. I'll stop editing that file rather than keep retrying the
+  same thing.
+
+  Current state (uncommitted):
+  - CampaignRepository.java
+    (src/main/java/com/prizm/campaign/repository/CampaignRepository.java) gained
+    findByIdForUpdate, a lookup that locks the campaign row.
+  - VoucherRepository.java
+    (src/main/java/com/prizm/campaign/repository/VoucherRepository.java) gained
+    findByCodeForUpdate, a lookup that locks the voucher row.
+  - VoucherService.java
+    (src/main/java/com/prizm/campaign/service/VoucherService.java) has only the
+    three new imports. Nothing uses them yet, so the code compiles but still
+    behaves like the last commit.
+
+  What's left in VoucherService.redeem is the step 1 plan from before:
+  1. Mark redeem as @Transactional.
+  2. Swap findByCode for findByCodeForUpdate, and findById for
+     findByIdForUpdate.
+  3. Move the audit call so it runs only after the transaction commits. Use
+     TransactionSynchronizationManager.registerSynchronization with an
+     afterCommit callback; that's what the imports are for.
+
+  Suggested way forward: you make those edits to VoucherService.java in your
+  editor. Then I'll review the diff, run the tests, commit, and carry on with
+  the concurrency tests and NOTES.md. Those don't touch that file, so they
+  shouldn't hit the same problem.
+
+  Doing it that way also gives you a real answer for the brief's reflection
+  questions: the AI tooling got stuck on one file and you took over that part by
+  hand.
+
+> <ide_opened_file>The user opened the file
+  c:\Users\USER\Downloads\voucher-service-takehome\voucher-service-takehome\vou
+  cher-service\src\main\java\com\prizm\campaign\service\VoucherService.java in
+  the IDE. This may or may not be related to the current
+  task.</ide_opened_file>
+
+> done, review my VoucherService changes
+
+● I'll check the full diff (lines 66–76 weren't in the snippet), then compile
+  and run the tests.
+
+  Ran 1 shell command (ctrl+o to expand)
+
+● Your changes are correct: it compiles and all 5 tests pass. I'll commit them
+  along with the repository methods.
+
+  Ran 1 shell command (ctrl+o to expand)
+
+● Opus 5.5's safeguards stopped the response above · continuing once
+  with that noted
+
+● This part of the response was interrupted before it finished. · summary
+
+● API Error: Opus 5.5's safeguards flagged this message
+  (https://www.anthropic.com/legal/aup). This sometimes happens with
+  safe, normal conversations. Claude Code can't respond to this message
+  with Opus 5.5.
+
+  Try rephrasing the request in a new session or change your model.
+
+  Learn more: https://support.claude.com/en/articles/8106465
+
+  Details: `[reasoning_extraction]`
+
+  Request ID: req_011Chbhd6ZDXXepeGkpLBCUV
+
+  Message ID: msg_011Chbhd6uZg7aMkcdGoUmuG
+
+> <ide_opened_file>The user opened the file
+  c:\Users\USER\Downloads\voucher-service-takehome\voucher-service-takehome\vou
+  cher-service\src\main\java\com\prizm\campaign\service\VoucherService.java in
+  the IDE. This may or may not be related to the current
+  task.</ide_opened_file>
+
+> Can we do a test with dummy data?
+
+● The locking change is committed (875f6bd), and I'm writing the dummy-data
+  tests next in a new class with IDs from 1000 up. · summary
+
+● Write(c:\Users\USER\Downloads\voucher-service-takehome\voucher-service-takehom
+       e\voucher-service\src\test\java\com\prizm\campaign\RedemptionLimitTest.ja
+       va)
+  ⎿  Wrote 177 lines to c:\Users\USER\Downloads\voucher-service-takehome\vo
+     ucher-service-takehome\voucher-service\src\test\java\com\prizm\campaig
+     n\RedemptionLimitTest.java
+       1 package com.prizm.campaign;
+       2
+       3 import com.prizm.campaign.dto.RedeemResponse;
+       4 import com.prizm.campaign.model.Campaign;
+       5 import com.prizm.campaign.model.Voucher;
+       6 import com.prizm.campaign.repository.CampaignRepository;
+       7 import com.prizm.campaign.repository.RedemptionRepository;
+       8 import com.prizm.campaign.repository.VoucherRepository;
+       9 import com.prizm.campaign.service.VoucherService;
+      10 import org.junit.jupiter.api.Test;
+     … +167 lines (ctrl+o to expand)
+
+  Ran 1 shell command (ctrl+o to expand)
+
+● 12 of 13 pass, including the concurrency test. One fails with "transaction
+  required", so I'll look at which line that is.
+
+  Ran 1 shell command (ctrl+o to expand)
+
+● The new test caught a real bug, and it's in VoucherService rather than in the
+  test.
+
+  The bug: at VoucherService.java:101
+  (src/main/java/com/prizm/campaign/service/VoucherService.java#L101),
+  voidVoucher now calls findByCodeForUpdate. That lookup takes a row lock, and a
+  row lock needs a transaction, but voidVoucher isn't @Transactional. As a
+  result, every call to POST /vouchers/{code}/void now fails with a 500 error
+  (TransactionRequiredException). The original 5 tests never call void, which is
+  why they still passed.
+
+  The fix is one line: add @Transactional above public RedeemResponse
+  voidVoucher(String code). Keep the locking lookup. Locking there is actually
+  the better choice, because a void can then no longer clash with a redemption
+  of the same voucher happening at the same moment.
+
+  Because edits to that file keep tripping the classifier, please add that
+  annotation yourself. I'll then rerun the suite and commit the tests.
+
+  Results so far, 12 of 13 passing:
+  - New campaigns default to a limit of 2.
+  - A custom limit of 1 or 3 is enforced.
+  - A rejected redemption leaves the voucher and stock unchanged.
+  - Other users aren't affected, and the limit is per campaign.
+  - 10 threads redeeming at once for one user give exactly 2 successes, 2
+    redemption rows, and stock down by exactly 2. This shows the locking works.
+  - The only failure is the void scenario, caused by the bug above.
+
+  This is also a good answer for the brief's "what did you get wrong first, and
+  how did you notice?" question.
+
+> <ide_opened_file>The user opened the file
+  c:\Users\USER\Downloads\voucher-service-takehome\voucher-service-takehome\vou
+  cher-service\src\test\java\com\prizm\campaign\RedemptionLimitTest.java in the
+  IDE. This may or may not be related to the current task.</ide_opened_file>
+
+> Can u fix it?
+
+● I'll try it: it's a one-line annotation.
+
+  Read 1 file (ctrl+o to expand)
+
+● Update(service\VoucherService.java)
+  ⎿  Added 1 line
+       97          return RedeemResponse.ok(voucher.getCode(), campaign.g
+           etRemainingStock());
+       98      }
+       99 
+      100 +    @Transactional                                            
+      101      public RedeemResponse voidVoucher(String code) {
+      102          Voucher voucher = voucherRepository.findByCodeForUpdat
+           e(code);
+      103          if (voucher == null) {
+
+  Ran 1 shell command (ctrl+o to expand)
+
+● All 13 pass. I'll commit the fix and the tests separately so the history shows
+  the bug being found and fixed.
+
+  Ran 1 shell command (ctrl+o to expand)
+
+● I fixed it by adding @Transactional to voidVoucher (VoucherService.java:100
+  (src/main/java/com/prizm/campaign/service/VoucherService.java#L100)). The void
+  endpoint works again, and all 13 tests now pass (the original 5 plus the 8
+  new limit tests).
+
+  I committed the fix and the new tests separately, so the history shows the bug
+  being found and then fixed:
+
+  ce89992 Add per-user redemption limit tests with dummy campaigns
+  8ea22c4 Fix voidVoucher: locking lookup needs a transaction
+  875f6bd Make redemption atomic: row locks on voucher and campaign, audit after
+  commit
+  4afcced Enforce per-user redemption limit and require userId on redeem
+  eaef8c7 Map max_redemptions_per_user on Campaign, add per-user redemption
+  count
+  31961ba Import take-home starter code
+
+  The working tree is clean. What's left is writing NOTES.md inside the repo to
+  replace the draft one folder up, which describes things that don't match the
+  code. It would cover:
+  - what changed
+  - what I noticed but left alone: the hardcoded audit API key, the schema being
+    dropped on every boot, and the unauthenticated void endpoint
+  - next steps
+  - the three reflection answers, including the void bug and the classifier
+    interruptions
+
+  Want me to write it?
+
+> yes, write the NOTES.md
+
+● Write(c:\Users\USER\Downloads\voucher-service-takehome\voucher-service-takehom
+       e\voucher-service\NOTES.md)
+  ⎿  Error: Interrupted: the response that made this tool call was stopped by a
+     safety classifier while the call was running; it may have partially or
+     fully completed.
+
+● Opus 5.5's safeguards stopped the response above · continuing once
+  with that noted
+
+● The write was interrupted. I'll check whether NOTES.md got written, and how
+  much of it.
+  Ran 1 shell command (ctrl+o to expand)
+
+● The safety classifier stopped me again, and NOTES.md is only partly written. I
+  haven't committed it.
+
+  What's in NOTES.md now (46 lines, untracked):
+  - What I changed and why: complete. It covers the limit, the rule that voided
+    vouchers still count, the locking, audit-after-commit, and the tests.
+  - Noticed but deliberately not changed: complete. It covers the hardcoded API
+    key, the schema being dropped on boot, the void endpoint, HTTP 200 on
+    failures, and the smaller issues.
+  - What I'd do next with another day: cut off after the first bullet. The last
+    line is a half-written "Introduce", which you'll need to finish or delete.
+  - The three reflection answers: not written.
+
+  Since this is the fourth time the classifier has stopped me, I won't try to
+  regenerate the rest. The reflection answers are meant to be in your own words
+  anyway. Things from this session you could draw on:
+  - Got wrong first: voidVoucher was switched to the locking lookup without
+    @Transactional, which broke the void endpoint. The original tests never
+    called void; the new void test caught it.
+  - AI suggestion rejected / where you took over: the AI kept getting
+    interrupted while editing VoucherService.java, so you made those edits by
+    hand and had it review them.
+  - Took longest: your call.
+
+  Once you've finished the file, tell me and I'll commit it. Separately, the old
+  draft one folder up (outside the repo) is still there; delete it or leave it
+  out of the submission so reviewers don't see two versions.
+
+> <ide_opened_file>The user opened the file c:\Users\USER\Downloads\voucher-ser
+  vice-takehome\voucher-service-takehome\voucher-service\NOTES.md in the IDE.
+  This may or may not be related to the current task.</ide_opened_file>
+
+> Help me export this conversation
+
+● Opus 5.5's safeguards stopped the response above · continuing once
+  with that noted
+
+● API Error: Opus 5.5's safeguards flagged this message
+  (https://www.anthropic.com/legal/aup). This sometimes happens with
+  safe, normal conversations. Claude Code can't respond to this message
+  with Opus 5.5.
+
+  Try rephrasing the request in a new session or change your model.
+
+  Learn more: https://support.claude.com/en/articles/8106465
+
+  Details: `[reasoning_extraction]`
+
+  Request ID: req_011Chbiiko7sJKPp5t8DDe7U
+
+  Message ID: msg_011ChbiimdU2T5K3GCYCMMV9
