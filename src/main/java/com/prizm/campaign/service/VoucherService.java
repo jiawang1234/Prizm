@@ -33,6 +33,10 @@ public class VoucherService {
 
     public RedeemResponse redeem(String code, String userId) {
 
+        if (userId == null || userId.isBlank()) {
+            return RedeemResponse.fail("userId is required");
+        }
+
         Voucher voucher = voucherRepository.findByCode(code);
         if (voucher == null) {
             return RedeemResponse.fail("Voucher not found");
@@ -54,6 +58,13 @@ public class VoucherService {
 
         if (campaign.getRemainingStock() <= 0) {
             return RedeemResponse.fail("Campaign out of stock");
+        }
+
+        // Counts redemption history, not vouchers currently REDEEMED: a voucher
+        // voided after redemption still uses up the user's quota.
+        long userRedemptions = redemptionRepository.countByCampaignIdAndUserId(campaign.getId(), userId);
+        if (userRedemptions >= campaign.getMaxRedemptionsPerUser()) {
+            return RedeemResponse.fail("User redemption limit reached for this campaign");
         }
 
         voucher.setStatus("REDEEMED");
